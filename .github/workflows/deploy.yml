@@ -1,0 +1,78 @@
+name: Deploy to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target Cloudflare environment
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      apply_migrations:
+        description: Apply pending D1 migrations before deploy
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: mw-rid-deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 26
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate source and deployment inputs
+        env:
+          MW_RID_D1_DATABASE_ID: ${{ vars.MW_RID_D1_DATABASE_ID }}
+          MW_RID_ISSUER: ${{ secrets.MW_RID_ISSUER }}
+          MW_RID_SIGNING_KEY_PEM: ${{ secrets.MW_RID_SIGNING_KEY_PEM }}
+          MW_RID_ADMIN_SECRET: ${{ secrets.MW_RID_ADMIN_SECRET }}
+          MW_RID_BOOTSTRAP_SECRET: ${{ secrets.MW_RID_BOOTSTRAP_SECRET }}
+          MW_RID_KEY_ENCRYPTION_KEY: ${{ secrets.MW_RID_KEY_ENCRYPTION_KEY }}
+        run: |
+          npm run check:deploy-config
+          test -n "$MW_RID_D1_DATABASE_ID"
+          test -n "$MW_RID_ISSUER"
+          test -n "$MW_RID_SIGNING_KEY_PEM"
+          test -n "$MW_RID_ADMIN_SECRET"
+          test -n "$MW_RID_BOOTSTRAP_SECRET"
+          test -n "$MW_RID_KEY_ENCRYPTION_KEY"
+
+      - name: Verify build and dry-run bundle
+        run: npm test && npm run test:sdk && npm run cf:dry-run
+
+      - name: Apply D1 migrations
+        if: ${{ inputs.apply_migrations }}
+        env:
+          MW_RID_D1_DATABASE_ID: ${{ vars.MW_RID_D1_DATABASE_ID }}
+        run: npm run cf:deploy:${{ inputs.environment }} -- --migrate-only
+
+      - name: Deploy Cloudflare Worker
+        env:
+          MW_RID_D1_DATABASE_ID: ${{ vars.MW_RID_D1_DATABASE_ID }}
+        run: npm run cf:deploy:${{ inputs.environment }}
+
+      - name: Verify health endpoint
+        env:
+          MW_RID_HEALTH_URL: ${{ vars.MW_RID_HEALTH_URL }}
+        run: test -n "$MW_RID_HEALTH_URL" && curl --fail --silent --show-error "$MW_RID_HEALTH_URL/health"
