@@ -45,7 +45,13 @@ export function registerUiRoutes(app: Hono, svc: RidAppServices): void {
     return c.html(
       renderShell(
         'Setup',
-        '<h1>Set up your identity provider</h1><form data-onboard><input name="setupSecret" type="password" placeholder="Setup secret" /><input name="username" placeholder="Owner username" /><input name="password" type="password" placeholder="Password (min 8 chars)" /><button type="submit">Create owner</button></form>',
+        '<h1>Set up your identity provider</h1>' +
+        '<form data-onboard>' +
+        '<input name="setupSecret" type="password" placeholder="Setup secret" />' +
+        '<input name="username" placeholder="Owner username" />' +
+        '<input name="password" type="password" placeholder="Password (min 8 chars)" />' +
+        '<button type="submit">Create owner</button>' +
+        '</form>',
       ),
     );
   });
@@ -54,7 +60,12 @@ export function registerUiRoutes(app: Hono, svc: RidAppServices): void {
     return c.html(
       renderShell(
         'Sign in',
-        '<h1>Sign in</h1><form data-login><input name="username" placeholder="Username" /><input name="password" type="password" placeholder="Password" /><button type="submit">Sign in</button></form>',
+        '<h1>Sign in</h1>' +
+        '<form data-login>' +
+        '<input name="username" placeholder="Username" />' +
+        '<input name="password" type="password" placeholder="Password" />' +
+        '<button type="submit">Sign in</button>' +
+        '</form>',
       ),
     );
   });
