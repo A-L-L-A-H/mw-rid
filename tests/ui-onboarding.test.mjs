@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { startRidServer } from '../apps/id/dist/server.js';
+import { buildAuthorizationUrl, createPkcePair } from '../packages/rid-sdk/dist/index.js';
+
+test('GET /api/setup/status transitions pending -> 409 after bootstrap consumed', async () => {
+  const running = await startRidServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: ':memory:',
+    nodeEnv: 'test',
+    bootstrapSecret: 't04-bootstrap-secret-01',
+    signingKeyOptions: { nodeEnv: 'test', allowEphemeralKeys: true },
+  });
+
+  try {
+    const pending = await fetch(`${running.url}/api/setup/status`);
+    assert.equal(pending.status, 200);
+    const pendingBody = await pending.json();
+    assert.equal(pendingBody.setupRequired, true);
+    assert.equal(pendingBody.status, 'pending');
+
+    const bootstrap = await fetch(`${running.url}/api/bootstrap`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        setupSecret: 't04-bootstrap-secret-01',
+        username: 't04_founder',
+        password: 'StrongPassword!123',
+        email: 't04-founder@moonwitness.local',
+      }),
+    });
+    assert.equal(bootstrap.status, 201);
+
+    const complete = await fetch(`${running.url}/api/setup/status`);
+    assert.equal(complete.status, 409);
+    const completeBody = await complete.json();
+    assert.equal(completeBody.status, 'complete');
+    assert.equal(completeBody.setupRequired, false);
+  } finally {
+    await running.close();
+  }
+});
+
+test('GET /login and GET /setup return HTML, and /auth interaction redirects to login', async () => {
+  const running = await startRidServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: ':memory:',
+    nodeEnv: 'test',
+    bootstrapSecret: 't04-bootstrap-secret-02',
+    signingKeyOptions: { nodeEnv: 'test', allowEphemeralKeys: true },
+  });
+
+  try {
+    const setup = await fetch(`${running.url}/setup`);
+    assert.equal(setup.status, 200);
+    assert.match(setup.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await setup.text(), /Set up your identity provider/);
+
+    const login = await fetch(`${running.url}/login`);
+    assert.equal(login.status, 200);
+    assert.match(login.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await login.text(), /Sign in/);
+
+    const bootstrap = await fetch(`${running.url}/api/bootstrap`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        setupSecret: 't04-bootstrap-secret-02',
+        username: 't04_founder',
+        password: 'StrongPassword!123',
+        email: 't04-founder@moonwitness.local',
+      }),
+    });
+    assert.equal(bootstrap.status, 201);
+
+    const pkce = createPkcePair();
+    const authUrl = buildAuthorizationUrl({
+      authorizationEndpoint: `${running.url}/auth`,
+      clientId: 'mw-board',
+      redirectUri: 'http://127.0.0.1:3000/auth/callback',
+      scope: 'openid profile email',
+      state: 't04-state-01',
+      codeChallenge: pkce.codeChallenge,
+      resource: 'urn:moonwitness:api',
+    });
+    const auth = await fetch(authUrl, { redirect: 'manual' });
+    assert.equal(auth.status, 303);
+    const interactionPath = auth.headers.get('location');
+    assert.ok(interactionPath?.startsWith('/interaction/'));
+    const loginRedirect = await fetch(`${running.url}${interactionPath}/login`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 't04_founder', password: 'StrongPassword!123' }),
+    });
+    assert.equal(loginRedirect.status, 303);
+    assert.ok(loginRedirect.headers.get('location')?.startsWith('/auth/'));
+  } finally {
+    await running.close();
+  }
+});
