@@ -110,6 +110,55 @@ function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
   });
 }
 
+function registerDeviceAuthorizationRoute(app: Hono, svc: RidAppServices): void {
+  app.post('/device_authorization', async (c) => {
+    try {
+      const form = await readFormOrJson(c.req.raw);
+      return c.json(await svc.oidcEngine.startDeviceAuthorization(form), 200, { 'cache-control': 'no-store' });
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerDeviceApprovalRoutes(app: Hono, svc: RidAppServices): void {
+  app.get('/device', (c) => c.html(renderShell('Device sign in')));
+
+  app.post('/device', async (c) => {
+    try {
+      const form = await readFormOrJson(c.req.raw);
+      const userCode = (form.get('user_code') ?? '').trim().toUpperCase();
+      const action = (form.get('action') ?? 'approve').trim();
+      if (!userCode) {
+        return c.json({ error: 'invalid_request', error_description: 'user_code is required.' }, 400);
+      }
+      const pending = await svc.oidcEngine.getPendingDeviceAuthorization(userCode);
+      if (!pending) {
+        return c.json({ error: 'expired_token', error_description: 'Device request is invalid or expired.' }, 404);
+      }
+      if (action === 'deny') {
+        const denied = await svc.oidcEngine.denyDeviceAuthorization(userCode);
+        return c.json({ status: denied ? 'denied' : 'unknown_request' }, 200);
+      }
+      const approved = await svc.oidcEngine.loginAndApproveDeviceAuthorization(
+        userCode,
+        (form.get('username') ?? '').trim(),
+        String(form.get('password') ?? ''),
+      );
+      if (!approved) {
+        return c.json({ error: 'invalid_request', error_description: 'Device request is invalid or expired.' }, 404);
+      }
+      return c.json({ status: 'approved', client_id: pending.clientId, scope: pending.scope }, 200);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
 function registerTokenRoute(app: Hono, svc: RidAppServices): void {
   app.post('/token', async (c) => {
     try {
@@ -124,6 +173,9 @@ function registerTokenRoute(app: Hono, svc: RidAppServices): void {
       }
       if (grantType === 'client_credentials') {
         return c.json(await svc.oidcEngine.exchangeClientCredentials(form, authHeader), 200);
+      }
+      if (grantType === 'urn:ietf:params:oauth:grant-type:device_code') {
+        return c.json(await svc.oidcEngine.exchangeDeviceCode(form), 200);
       }
       throw new OidcError('unsupported_grant_type', `Unsupported grant_type: ${grantType || 'missing'}`);
     } catch (err) {
@@ -158,6 +210,8 @@ export function registerOidcRoutes(app: Hono, svc: RidAppServices): void {
   registerAuthStartRoute(app, svc);
   registerAuthResumeRoute(app, svc);
   registerInteractionRoutes(app, svc);
+  registerDeviceAuthorizationRoute(app, svc);
+  registerDeviceApprovalRoutes(app, svc);
   registerTokenRoute(app, svc);
   registerUserInfoAndRevocationRoutes(app, svc);
 }

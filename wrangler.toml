@@ -19,6 +19,10 @@ MW_RID_KEY_ROTATION_GRACE_SECONDS = "3600"
 
 [env.staging]
 name = "mw-rid-staging"
+workers_dev = true
+routes = [
+  { pattern = "rid.a-l-l-a-h.com", custom_domain = true }
+]
 
 [env.staging.vars]
 NODE_ENV = "staging"

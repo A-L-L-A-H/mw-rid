@@ -46,6 +46,23 @@ export interface RefreshTokenRecord {
   resource: string;
 }
 
+export interface DeviceCodeRecord {
+  deviceCode: string;
+  grantId: string;
+  clientId: string;
+  scope: string;
+  resource: string;
+  userCode: string;
+  status: 'pending' | 'authorized' | 'denied' | 'expired';
+  interval: number;
+  accountId?: string;
+  authorizationCode?: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: 'S256';
+  lastPolledAt?: number;
+  accessTokenIssued?: boolean;
+}
+
 export class OidcError extends Error {
   constructor(
     public readonly error: string,
