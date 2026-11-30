@@ -49,6 +49,51 @@ test('GET /api/setup/status transitions pending -> 409 after bootstrap consumed'
   }
 });
 
+test('GET /interaction/:uid serves the login shell to browsers and JSON to API clients', async () => {
+  const running = await startRidServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: ':memory:',
+    nodeEnv: 'test',
+    bootstrapSecret: 't04-bootstrap-secret-03',
+    signingKeyOptions: { nodeEnv: 'test', allowEphemeralKeys: true },
+  });
+
+  try {
+    const pkce = createPkcePair();
+    const authUrl = buildAuthorizationUrl({
+      authorizationEndpoint: `${running.url}/auth`,
+      clientId: 'mw-board',
+      redirectUri: 'http://127.0.0.1:3000/auth/callback',
+      scope: 'openid profile email',
+      state: 't04-state-03',
+      codeChallenge: pkce.codeChallenge,
+      resource: 'urn:moonwitness:api',
+    });
+    const auth = await fetch(authUrl, { redirect: 'manual' });
+    assert.equal(auth.status, 303);
+    const interactionPath = auth.headers.get('location');
+    assert.ok(interactionPath?.startsWith('/interaction/'));
+
+    const browserView = await fetch(`${running.url}${interactionPath}`, {
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    });
+    assert.equal(browserView.status, 200);
+    assert.match(browserView.headers.get('content-type') ?? '', /text\/html/);
+    assert.match(await browserView.text(), /<div id="root"><\/div>/);
+
+    const apiView = await fetch(`${running.url}${interactionPath}`, {
+      headers: { accept: 'application/json' },
+    });
+    assert.equal(apiView.status, 200);
+    const apiBody = await apiView.json();
+    assert.equal(apiBody.uid, interactionPath.split('/').pop());
+    assert.equal(apiBody.prompt, 'login');
+  } finally {
+    await running.close();
+  }
+});
+
 test('GET /login and GET /setup return HTML, and /auth interaction redirects to login', async () => {
   const running = await startRidServer({
     port: 0,

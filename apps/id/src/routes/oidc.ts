@@ -1,8 +1,13 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { OidcError } from '../oidc/types.js';
 import { readFormOrJson, readJsonBodySafe, type RidAppServices } from './context.js';
+import { renderShell } from './ui.js';
 
-function handleOidcError(err: unknown, defaultStatus: 400 | 401 | 404 = 400): { body: Record<string, string>; status: 400 | 401 | 404 } | null {
+function handleOidcError(
+  err: unknown,
+  defaultStatus: 400 | 401 | 404 = 400,
+): { body: Record<string, string>; status: 400 | 401 | 404 } | null {
   if (!(err instanceof OidcError)) {
     return null;
   }
@@ -54,22 +59,30 @@ function registerAuthResumeRoute(app: Hono, svc: RidAppServices): void {
   });
 }
 
+async function handleInteractionGet(c: Context, svc: RidAppServices): Promise<Response> {
+  const acceptsHtml = (c.req.header('accept') ?? '').includes('text/html');
+  if (acceptsHtml) {
+    return c.html(renderShell('Sign in'));
+  }
+  const uid = c.req.param('uid');
+  if (!uid) return c.json({ error: 'invalid_request', error_description: 'Missing interaction uid.' }, 400);
+  try {
+    const details = await svc.oidcEngine.getInteraction(uid);
+    return c.json({
+      uid: details.uid,
+      prompt: 'login',
+      client_id: details.params.client_id,
+      login_url: `/interaction/${details.uid}/login`,
+    });
+  } catch (err) {
+    const mapped = handleOidcError(err, 404);
+    if (mapped) return c.json(mapped.body, mapped.status);
+    throw err;
+  }
+}
+
 function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
-  app.get('/interaction/:uid', async (c) => {
-    try {
-      const details = await svc.oidcEngine.getInteraction(c.req.param('uid'));
-      return c.json({
-        uid: details.uid,
-        prompt: 'login',
-        client_id: details.params.client_id,
-        login_url: `/interaction/${details.uid}/login`,
-      });
-    } catch (err) {
-      const mapped = handleOidcError(err, 404);
-      if (mapped) return c.json(mapped.body, mapped.status);
-      throw err;
-    }
-  });
+  app.get('/interaction/:uid', (c) => handleInteractionGet(c, svc));
 
   app.post('/interaction/:uid/login', async (c) => {
     try {
@@ -79,10 +92,19 @@ function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
         String(body.username ?? '').trim(),
         String(body.password ?? ''),
       );
+      const wantsJson = c.req.header('accept')?.includes('application/json');
+      if (wantsJson) {
+        return c.json({ redirectTo: result.redirectTo }, 200);
+      }
       return c.redirect(result.redirectTo, 303);
     } catch (err) {
       const mapped = handleOidcError(err);
-      if (mapped) return c.json(mapped.body, mapped.status);
+      if (mapped) {
+        const wantsJson = c.req.header('accept')?.includes('application/json');
+        if (wantsJson) {
+          return c.json(mapped.body, mapped.status);
+        }
+      }
       throw err;
     }
   });

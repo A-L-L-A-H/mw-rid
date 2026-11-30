@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { RidAppServices } from './context.js';
 
-function renderShell(title: string): string {
+export function renderShell(title: string): string {
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -39,6 +39,12 @@ export function registerUiRoutes(app: Hono, svc: RidAppServices): void {
       },
       200,
     );
+  });
+
+  app.get('/', async (c) => {
+    const status = await svc.store.getBootstrapStatus();
+    const ownerConfigured = Boolean(status.ownerSub);
+    return c.redirect(ownerConfigured ? '/login' : '/setup', 303);
   });
 
   app.get('/setup', (c) => c.html(renderShell('Setup')));
