@@ -4,20 +4,43 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=26.0.0"
   },
   "workspaces": [
     "packages/rid-sdk",
     "apps/id"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@moonwitness/rid-sdk && npm run build --workspace=@moonwitness/rid-server",
+    "build": "npm run build --workspace=@moonwitness/rid-sdk && npm run build --workspace=@moonwitness/rid-server && npm run build:client",
+    "build:client": "vite build",
     "typecheck": "npm run build",
     "test": "npm run build && node --test tests/*.test.mjs",
-    "start": "node apps/id/dist/index.js"
+    "test:sdk": "bun test packages/rid-sdk/tests/verifier.test.ts",
+    "check:deploy-config": "node scripts/ci/check-deploy-config.mjs",
+    "start": "node apps/id/dist/index.js",
+    "cf:dev": "node scripts/dev/run-worker-local.mjs",
+    "cf:migrate:local": "node scripts/dev/run-worker-local.mjs --migrate-only",
+    "cf:migrate:staging": "node scripts/ops/deploy-worker.mjs staging mw-rid-db-staging --migrate-only",
+    "cf:migrate:remote": "node scripts/ops/deploy-worker.mjs production mw-rid-db --migrate-only",
+    "cf:dry-run": "wrangler deploy --dry-run --env \"\"",
+    "cf:deploy:staging": "node scripts/ops/deploy-worker.mjs staging mw-rid-db-staging --migrate",
+    "cf:deploy:production": "node scripts/ops/deploy-worker.mjs production mw-rid-db --migrate",
+    "cf:deploy": "npm run cf:deploy:production"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.70.2",
+    "@cloudflare/workers-types": "^5.20261128.1",
     "@types/node": "^22.15.0",
-    "typescript": "^5.8.3"
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.0",
+    "wrangler": "^4.169.0"
+  },
+  "dependencies": {
+    "@moonwitness/ui": "file:../mw-design/packages/ui",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
   }
 }

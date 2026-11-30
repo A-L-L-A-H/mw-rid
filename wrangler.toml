@@ -1,0 +1,35 @@
+name = "mw-rid"
+main = "apps/id/src/worker.ts"
+compatibility_date = "2026-11-27"
+compatibility_flags = ["nodejs_compat"]
+
+# Vite client build is emitted to ./dist/client and served by the ASSETS binding.
+[assets]
+directory = "./dist/client"
+binding = "ASSETS"
+
+# D1 IDs are injected by scripts/ops/deploy-worker.mjs from Wrangler's
+# environment-specific resources. Keeping them out of source prevents a local
+# placeholder from being mistaken for a deployable production binding.
+
+[vars]
+NODE_ENV = "development"
+MW_RID_DEFAULT_AUDIENCE = "urn:moonwitness:api"
+MW_RID_KEY_ROTATION_GRACE_SECONDS = "3600"
+
+[env.staging]
+name = "mw-rid-staging"
+
+[env.staging.vars]
+NODE_ENV = "staging"
+MW_RID_DEFAULT_AUDIENCE = "urn:moonwitness:api"
+MW_RID_KEY_ROTATION_GRACE_SECONDS = "3600"
+
+[env.production]
+name = "mw-rid"
+
+[env.production.vars]
+# Set with: wrangler secret put MW_RID_ISSUER --env production
+NODE_ENV = "production"
+MW_RID_DEFAULT_AUDIENCE = "urn:moonwitness:api"
+MW_RID_KEY_ROTATION_GRACE_SECONDS = "3600"
