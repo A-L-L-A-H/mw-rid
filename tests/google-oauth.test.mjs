@@ -87,11 +87,13 @@ test('GoogleOAuthService builds authorization URL and verifies HMAC state with e
   });
 });
 
-test('GoogleOAuthService rejects unverified emails and hosted-domain mismatches, and upserts/links accounts', async () => {
+test(
+  'GoogleOAuthService rejects unverified emails and hosted-domain mismatches and links accounts',
+  async () => {
   const db = new IdentityDatabase(':memory:');
   try {
     // Pre-create an account with matching email to test account linking
-    const existing = db.createAccount({
+    const existing = await db.createAccount({
       username: 'existing_alice',
       password: 'Password!1234',
       email: 'alice@moonwitness.com',
@@ -202,11 +204,13 @@ test('GoogleOAuthService rejects unverified emails and hosted-domain mismatches,
       (err) => err instanceof GoogleOAuthError && err.code === 'hosted_domain_forbidden',
     );
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('startRidServer returns 503 when Google OAuth is unconfigured and handles full start/callback when configured', async () => {
+test(
+  'startRidServer handles unconfigured and configured Google OAuth callbacks',
+  async () => {
   const unconfigured = await startRidServer({
     port: 0,
     host: '127.0.0.1',

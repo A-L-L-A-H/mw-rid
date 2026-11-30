@@ -1,10 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { hashSecretSha256, verifySecretSha256 } from '../crypto/passwords.js';
-import type {
-  IdentityDatabase,
-  TenantApiKeyRecord,
-  TenantApiKeyStatus,
-} from '../storage/sqlite.js';
+import type { IdentityStore, TenantApiKeyRecord, TenantApiKeyStatus } from '../storage/types.js';
 
 export type { TenantApiKeyRecord, TenantApiKeyStatus };
 
@@ -43,10 +39,7 @@ export type VerifiedTenantApiKey =
       keyPrefix: string;
       scopes: string[];
     }
-  | {
-      valid: false;
-      reason: 'invalid_format' | 'not_found' | 'revoked' | 'expired';
-    };
+  | { valid: false; reason: 'invalid_format' | 'not_found' | 'revoked' | 'expired' };
 
 const MS_PER_DAY = 86_400_000;
 
@@ -57,7 +50,7 @@ function parseScopes(scopesJson: string): string[] {
       return parsed.filter((entry): entry is string => typeof entry === 'string');
     }
   } catch {
-    // Fallback for unexpected malformed JSON
+    return [];
   }
   return [];
 }
@@ -78,13 +71,9 @@ function toPublicView(record: TenantApiKeyRecord): TenantApiKeyPublicView {
 }
 
 export class TenantApiKeyService {
-  private readonly identityDb: IdentityDatabase;
+  constructor(private readonly identityDb: IdentityStore) {}
 
-  constructor(identityDb: IdentityDatabase) {
-    this.identityDb = identityDb;
-  }
-
-  public createKey(input: CreateTenantApiKeyInput): CreatedTenantApiKey {
+  public async createKey(input: CreateTenantApiKeyInput): Promise<CreatedTenantApiKey> {
     const tenantId = input.tenantId.trim();
     const name = input.name.trim();
     if (!tenantId) {
@@ -94,7 +83,7 @@ export class TenantApiKeyService {
       throw new Error('name is required.');
     }
 
-    const rawScopes = input.scopes ?? ['api:read'];
+    const rawScopes = input.scopes === undefined ? ['api:read'] : input.scopes;
     const scopes = Array.from(
       new Set(rawScopes.map((entry) => String(entry).trim()).filter((entry) => entry.length > 0)),
     );
@@ -102,7 +91,7 @@ export class TenantApiKeyService {
       throw new Error('At least one valid scope is required.');
     }
 
-    const nowMs = input.nowMs ?? Date.now();
+    const nowMs = input.nowMs === undefined ? Date.now() : input.nowMs;
     let expiresAt: string | null = null;
     if (input.expiresInDays !== undefined) {
       if (!Number.isFinite(input.expiresInDays) || input.expiresInDays <= 0) {
@@ -112,13 +101,11 @@ export class TenantApiKeyService {
     }
 
     const id = `key_${randomUUID()}`;
-    const prefixHex = randomBytes(6).toString('hex');
-    const secretPart = randomBytes(24).toString('base64url');
-    const keyPrefix = `mw_k_${prefixHex}`;
-    const apiKey = `${keyPrefix}_${secretPart}`;
+    const keyPrefix = `mw_k_${randomBytes(6).toString('hex')}`;
+    const apiKey = `${keyPrefix}_${randomBytes(24).toString('base64url')}`;
     const secretHash = hashSecretSha256(apiKey);
 
-    const record = this.identityDb.createTenantApiKey({
+    const record = await this.identityDb.createTenantApiKey({
       id,
       tenantId,
       name,
@@ -129,13 +116,10 @@ export class TenantApiKeyService {
       createdAt: new Date(nowMs).toISOString(),
     });
 
-    return {
-      key: toPublicView(record),
-      apiKey,
-    };
+    return { key: toPublicView(record), apiKey };
   }
 
-  public verifyKey(rawKey: string, nowMs: number = Date.now()): VerifiedTenantApiKey {
+  public async verifyKey(rawKey: string, nowMs: number = Date.now()): Promise<VerifiedTenantApiKey> {
     if (typeof rawKey !== 'string') {
       return { valid: false, reason: 'invalid_format' };
     }
@@ -145,15 +129,13 @@ export class TenantApiKeyService {
     }
 
     const secretHash = hashSecretSha256(trimmed);
-    const record = this.identityDb.findTenantApiKeyBySecretHash(secretHash);
+    const record = await this.identityDb.findTenantApiKeyBySecretHash(secretHash);
     if (!record || !verifySecretSha256(trimmed, record.secret_hash)) {
       return { valid: false, reason: 'not_found' };
     }
-
     if (record.status !== 'active') {
       return { valid: false, reason: 'revoked' };
     }
-
     if (record.expires_at !== null) {
       const expiresAtMs = Date.parse(record.expires_at);
       if (!Number.isFinite(expiresAtMs) || nowMs > expiresAtMs) {
@@ -161,7 +143,7 @@ export class TenantApiKeyService {
       }
     }
 
-    this.identityDb.touchTenantApiKeyLastUsed(record.id, new Date(nowMs).toISOString());
+    await this.identityDb.touchTenantApiKeyLastUsed(record.id, new Date(nowMs).toISOString());
 
     return {
       valid: true,
@@ -173,15 +155,16 @@ export class TenantApiKeyService {
     };
   }
 
-  public listKeys(tenantId: string): TenantApiKeyPublicView[] {
+  public async listKeys(tenantId: string): Promise<TenantApiKeyPublicView[]> {
     const normalizedTenantId = tenantId.trim();
     if (!normalizedTenantId) {
       throw new Error('tenantId is required.');
     }
-    return this.identityDb.listTenantApiKeys(normalizedTenantId).map(toPublicView);
+    const rows = await this.identityDb.listTenantApiKeys(normalizedTenantId);
+    return rows.map(toPublicView);
   }
 
-  public revokeKey(id: string, tenantId?: string): boolean {
+  public async revokeKey(id: string, tenantId?: string): Promise<boolean> {
     const trimmedId = id.trim();
     if (!trimmedId) {
       return false;
@@ -194,6 +177,6 @@ export class TenantApiKeyService {
   }
 }
 
-export function createTenantApiKeyService(identityDb: IdentityDatabase): TenantApiKeyService {
+export function createTenantApiKeyService(identityDb: IdentityStore): TenantApiKeyService {
   return new TenantApiKeyService(identityDb);
 }

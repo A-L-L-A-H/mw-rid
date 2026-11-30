@@ -46,7 +46,7 @@ test('EmailOtpService console fallback logs structured entry and verifies within
   assert.equal(logs[0].code, sent.previewCode);
 
   // Valid exactly at 5-min boundary
-  const verified = service.verifyOtp({
+  const verified = await service.verifyOtp({
     email: 'alice@moonwitness.local',
     code: sent.previewCode,
     token: sent.token,
@@ -60,7 +60,7 @@ test('EmailOtpService console fallback logs structured entry and verifies within
   });
 
   // Single-use replay MUST be rejected
-  const replay = service.verifyOtp({
+  const replay = await service.verifyOtp({
     email: 'alice@moonwitness.local',
     code: sent.previewCode,
     token: sent.token,
@@ -87,7 +87,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
 
   // Expired (> 5 min)
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'bob@moonwitness.local',
       code: sent.previewCode,
       token: sent.token,
@@ -101,7 +101,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
   const parts = sent.token.split('.');
   const tamperedSigToken = `${parts[0]}.${parts[1]}.AAAA${parts[2].slice(4)}`;
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'bob@moonwitness.local',
       code: sent.previewCode,
       token: tamperedSigToken,
@@ -113,7 +113,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
 
   // Wrong email
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'eve@moonwitness.local',
       code: sent.previewCode,
       token: sent.token,
@@ -125,7 +125,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
 
   // Wrong purpose
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'bob@moonwitness.local',
       code: sent.previewCode,
       token: sent.token,
@@ -138,7 +138,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
   // Wrong code
   const wrongCode = sent.previewCode === '123456' ? '654321' : '123456';
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'bob@moonwitness.local',
       code: wrongCode,
       token: sent.token,
@@ -150,7 +150,7 @@ test('EmailOtpService rejects expired, tampered, wrong code, wrong email, and wr
 
   // Original token still works after failed verification attempts
   assert.deepEqual(
-    service.verifyOtp({
+    await service.verifyOtp({
       email: 'bob@moonwitness.local',
       code: sent.previewCode,
       token: sent.token,
@@ -299,7 +299,7 @@ test('startRidServer OTP request, verify, and password-reset endpoints work end-
     assert.equal(resetConfirmBody.reset, true);
     assert.equal(resetConfirmBody.sub, created.sub);
 
-    const updatedAccount = running.identityDb.findAccountByEmail('resetuser@moonwitness.local');
+    const updatedAccount = await running.identityDb.findAccountByEmail('resetuser@moonwitness.local');
     assert.ok(updatedAccount);
     assert.equal(verifyPassword('OldPassword!123', updatedAccount.password_hash), false);
     assert.equal(verifyPassword('NewStrongPassword!456', updatedAccount.password_hash), true);
@@ -320,6 +320,7 @@ test('startRidServer never leaks previewCode when nodeEnv is production', async 
     host: '127.0.0.1',
     dbPath: ':memory:',
     nodeEnv: 'production',
+    issuer: 'https://id.moonwitness.test',
     signingKeyOptions: { nodeEnv: 'production', signingKeyPem: privateKey },
     otpOptions: {
       nodeEnv: 'production',
