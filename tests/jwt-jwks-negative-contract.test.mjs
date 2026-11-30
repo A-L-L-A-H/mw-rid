@@ -96,6 +96,7 @@ async function issueAccessToken(privateKey, kid, overrides = {}) {
     sub: 'rid_negative_contract',
     scope: 'api:read',
     client_id: 'mw-board',
+    jti: 'jti-negative-contract',
     iss: ISSUER,
     aud: AUDIENCE,
     iat: now,
@@ -137,10 +138,14 @@ async function obtainAuthorizationCode(running) {
     resource: AUDIENCE,
   });
 
-  let cookieJar = new Map();
+  const { code } = await completeBrowserLogin(running, authorizationUrl);
+  return { code, redirectUri, codeVerifier: pkce.codeVerifier, tokenEndpoint: discovery.token_endpoint };
+}
+
+async function completeBrowserLogin(running, authorizationUrl) {
   const authResponse = await fetch(authorizationUrl, { redirect: 'manual' });
   assert.equal(authResponse.status, 303);
-  cookieJar = mergeCookies(cookieJar, authResponse.headers.getSetCookie());
+  let cookieJar = mergeCookies(new Map(), authResponse.headers.getSetCookie());
   const interactionLocation = authResponse.headers.get('location');
   assert.ok(interactionLocation && interactionLocation.startsWith('/interaction/'));
 
@@ -170,11 +175,10 @@ async function obtainAuthorizationCode(running) {
   });
   assert.equal(callbackResponse.status, 303);
   const callbackUrl = new URL(callbackResponse.headers.get('location'));
-  assert.equal(callbackUrl.searchParams.get('state'), state);
+  assert.equal(callbackUrl.searchParams.get('state'), 'negative-contract-state');
   const code = callbackUrl.searchParams.get('code');
   assert.ok(code);
-
-  return { code, redirectUri, codeVerifier: pkce.codeVerifier, tokenEndpoint: discovery.token_endpoint };
+  return { code, cookieJar };
 }
 
 async function exchangeAuthorizationCode(tokenEndpoint, grant) {
@@ -192,7 +196,9 @@ async function exchangeAuthorizationCode(tokenEndpoint, grant) {
   });
 }
 
-test('verifyAccessToken rejects alg:none, wrong issuer, wrong audience, expired exp, and unknown kid through real JWKS retrieval', async () => {
+test(
+  'verifyAccessToken rejects invalid algorithm, issuer, audience, expiry, and unknown kid',
+  async () => {
   const fixture = await createSigningFixture();
   const jwksServer = await startJwksServer([fixture.publicJwk]);
   const jwksUri = `${jwksServer.url}/jwks`;

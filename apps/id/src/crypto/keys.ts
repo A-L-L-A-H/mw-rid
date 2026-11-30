@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import {
   calculateJwkThumbprint,
   exportJWK,
@@ -6,6 +5,9 @@ import {
   importPKCS8,
   type JWK,
 } from 'jose';
+import { readEnvValue, type RidWorkerEnv } from '../config.js';
+import type { IdentityStore, PersistedSigningKeySlot } from '../storage/types.js';
+import { sealJwk, unsealJwk } from './jwk-seal.js';
 
 export interface SigningKeySet {
   keys: JWK[];
@@ -20,6 +22,9 @@ export interface LoadSigningKeysOptions {
   graceWindowSeconds?: number;
   allowEphemeralKeys?: boolean;
   nowMs?: number;
+  env?: RidWorkerEnv;
+  store?: IdentityStore;
+  keyEncryptionSecret?: string;
 }
 
 export interface SigningKeyEntry {
@@ -44,21 +49,13 @@ export interface KeyRotationResult {
   kids: string[];
 }
 
-export interface KeyRotationStatus {
-  activeKid: string;
-  previousKid: string | null;
-  graceExpiresAt: string | null;
-  kids: string[];
-}
+export type KeyRotationStatus = KeyRotationResult;
 
 const DEFAULT_GRACE_WINDOW_SECONDS = 3600;
 
-function resolvePem(pemValue?: string, pemPath?: string): string | undefined {
+function normalizePem(pemValue?: string): string | undefined {
   if (pemValue && pemValue.trim().length > 0) {
     return pemValue.replace(/\\n/g, '\n');
-  }
-  if (pemPath && pemPath.trim().length > 0) {
-    return readFileSync(pemPath, 'utf8');
   }
   return undefined;
 }
@@ -82,12 +79,7 @@ async function importRs256KeyEntry(
   const privateKey = await importPKCS8(pem, 'RS256', { extractable: true });
   const privateJwk = await exportJWK(privateKey);
   const kid = await calculateJwkThumbprint(privateJwk, 'sha256');
-  const fullPrivateJwk: JWK = {
-    ...privateJwk,
-    alg: 'RS256',
-    use: 'sig',
-    kid,
-  };
+  const fullPrivateJwk: JWK = { ...privateJwk, alg: 'RS256', use: 'sig', kid };
   return {
     kid,
     privateJwk: fullPrivateJwk,
@@ -101,12 +93,7 @@ async function generateRs256KeyEntry(createdAtMs: number): Promise<SigningKeyEnt
   const { privateKey } = await generateKeyPair('RS256', { extractable: true });
   const privateJwk = await exportJWK(privateKey);
   const kid = await calculateJwkThumbprint(privateJwk, 'sha256');
-  const fullPrivateJwk: JWK = {
-    ...privateJwk,
-    alg: 'RS256',
-    use: 'sig',
-    kid,
-  };
+  const fullPrivateJwk: JWK = { ...privateJwk, alg: 'RS256', use: 'sig', kid };
   return {
     kid,
     privateJwk: fullPrivateJwk,
@@ -132,25 +119,27 @@ export class SigningKeyManager {
   private active: SigningKeyEntry;
   private previous: SigningKeyEntry | null;
   private readonly defaultGraceWindowSeconds: number;
+  private readonly store?: IdentityStore;
+  private readonly keyEncryptionSecret?: string;
 
   constructor(
     active: SigningKeyEntry,
     previous: SigningKeyEntry | null = null,
     defaultGraceWindowSeconds: number = DEFAULT_GRACE_WINDOW_SECONDS,
+    persistence?: { store?: IdentityStore; keyEncryptionSecret?: string },
   ) {
     this.active = active;
     this.previous = previous;
     this.defaultGraceWindowSeconds = resolveGraceWindowSeconds(defaultGraceWindowSeconds);
+    this.store = persistence?.store;
+    this.keyEncryptionSecret = persistence?.keyEncryptionSecret;
   }
 
   private getValidPrevious(nowMs: number = Date.now()): SigningKeyEntry | null {
     if (!this.previous) {
       return null;
     }
-    if (
-      this.previous.graceExpiresAtMs !== undefined &&
-      nowMs > this.previous.graceExpiresAtMs
-    ) {
+    if (this.previous.graceExpiresAtMs !== undefined && nowMs > this.previous.graceExpiresAtMs) {
       this.previous = null;
       return null;
     }
@@ -159,6 +148,10 @@ export class SigningKeyManager {
 
   public getActiveKid(): string {
     return this.active.kid;
+  }
+
+  public getActivePrivateJwk(): JWK {
+    return this.active.privateJwk;
   }
 
   public getPreviousKid(nowMs: number = Date.now()): string | null {
@@ -196,6 +189,32 @@ export class SigningKeyManager {
     };
   }
 
+  public async persistToStore(): Promise<void> {
+    if (!this.store || !this.keyEncryptionSecret) {
+      return;
+    }
+    const slots: PersistedSigningKeySlot[] = [
+      {
+        slot: 'active',
+        kid: this.active.kid,
+        encrypted_jwk: sealJwk(this.active.privateJwk, this.keyEncryptionSecret),
+        created_at: this.active.createdAt,
+        grace_expires_at_ms: null,
+      },
+    ];
+    const validPrevious = this.getValidPrevious();
+    if (validPrevious) {
+      slots.push({
+        slot: 'previous',
+        kid: validPrevious.kid,
+        encrypted_jwk: sealJwk(validPrevious.privateJwk, this.keyEncryptionSecret),
+        created_at: validPrevious.createdAt,
+        grace_expires_at_ms: validPrevious.graceExpiresAtMs ?? null,
+      });
+    }
+    await this.store.saveSigningKeySlots(slots);
+  }
+
   public async rotateKey(options: RotateSigningKeyOptions = {}): Promise<KeyRotationResult> {
     const nowMs = options.nowMs ?? Date.now();
     const graceWindowSeconds = resolveGraceWindowSeconds(
@@ -203,7 +222,7 @@ export class SigningKeyManager {
       this.defaultGraceWindowSeconds,
     );
 
-    const nextPem = resolvePem(options.signingKeyPem, options.signingKeyPath);
+    const nextPem = normalizePem(options.signingKeyPem);
     const nextActive = nextPem
       ? await importRs256KeyEntry(nextPem, nowMs)
       : await generateRs256KeyEntry(nowMs);
@@ -212,52 +231,74 @@ export class SigningKeyManager {
       throw new Error('New signing key must differ from the current active signing key.');
     }
 
-    if (graceWindowSeconds > 0) {
-      const graceExpiresAtMs = nowMs + graceWindowSeconds * 1000;
-      this.previous = {
-        ...this.active,
-        graceExpiresAtMs,
-      };
-    } else {
-      this.previous = null;
-    }
-
+    this.previous =
+      graceWindowSeconds > 0
+        ? { ...this.active, graceExpiresAtMs: nowMs + graceWindowSeconds * 1000 }
+        : null;
     this.active = nextActive;
 
+    await this.persistToStore();
     return this.getKeyStatus(nowMs);
   }
 
-  public expireGraceKey(): boolean {
+  public async expireGraceKey(): Promise<boolean> {
     if (!this.previous) {
       return false;
     }
     this.previous = null;
+    await this.persistToStore();
     return true;
   }
+}
+
+function hydrateEntryFromSlot(slot: PersistedSigningKeySlot, secret: string): SigningKeyEntry {
+  const privateJwk = unsealJwk(slot.encrypted_jwk, secret);
+  return {
+    kid: slot.kid,
+    privateJwk,
+    publicJwk: toPublicJwk(privateJwk),
+    createdAt: slot.created_at,
+    graceExpiresAtMs: slot.grace_expires_at_ms ?? undefined,
+  };
 }
 
 export async function createSigningKeyManager(
   options: LoadSigningKeysOptions = {},
 ): Promise<SigningKeyManager> {
   const nowMs = options.nowMs ?? Date.now();
-  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
+  const nodeEnv = options.nodeEnv ?? readEnvValue(options.env, 'NODE_ENV') ?? 'development';
   const isProduction = nodeEnv === 'production';
 
-  const envGraceRaw = process.env.MW_RID_KEY_ROTATION_GRACE_SECONDS;
+  const envGraceRaw = readEnvValue(options.env, 'MW_RID_KEY_ROTATION_GRACE_SECONDS');
   const envGraceSeconds =
-    envGraceRaw !== undefined && envGraceRaw.trim().length > 0
-      ? Number(envGraceRaw)
-      : undefined;
+    envGraceRaw !== undefined && envGraceRaw.trim().length > 0 ? Number(envGraceRaw) : undefined;
   const defaultGraceWindowSeconds = resolveGraceWindowSeconds(
     options.graceWindowSeconds ?? envGraceSeconds,
     DEFAULT_GRACE_WINDOW_SECONDS,
   );
 
-  const activePem = resolvePem(
-    options.signingKeyPem ?? process.env.MW_RID_SIGNING_KEY_PEM,
-    options.signingKeyPath ?? process.env.MW_RID_SIGNING_KEY_PATH,
-  );
+  const keyEncryptionSecret =
+    options.keyEncryptionSecret ??
+    readEnvValue(options.env, 'MW_RID_KEY_ENCRYPTION_KEY') ??
+    readEnvValue(options.env, 'MW_RID_COOKIE_SECRET');
 
+  if (options.store && keyEncryptionSecret) {
+    const slots = await options.store.loadSigningKeySlots();
+    const activeSlot = slots.find((slot) => slot.slot === 'active');
+    if (activeSlot) {
+      const active = hydrateEntryFromSlot(activeSlot, keyEncryptionSecret);
+      const prevSlot = slots.find((slot) => slot.slot === 'previous');
+      const previous = prevSlot ? hydrateEntryFromSlot(prevSlot, keyEncryptionSecret) : null;
+      return new SigningKeyManager(active, previous, defaultGraceWindowSeconds, {
+        store: options.store,
+        keyEncryptionSecret,
+      });
+    }
+  }
+
+  const activePem = normalizePem(
+    options.signingKeyPem ?? readEnvValue(options.env, 'MW_RID_SIGNING_KEY_PEM'),
+  );
   let activeEntry: SigningKeyEntry;
   if (activePem) {
     activeEntry = await importRs256KeyEntry(activePem, nowMs);
@@ -267,25 +308,20 @@ export async function createSigningKeyManager(
         'Fail-closed: MW_RID_SIGNING_KEY_PEM or MW_RID_SIGNING_KEY_PATH is required in production.',
       );
     }
-
     const allowEphemeral =
       options.allowEphemeralKeys ??
-      (nodeEnv === 'test' || process.env.MW_RID_ALLOW_EPHEMERAL_KEYS === '1');
-
+      (nodeEnv === 'test' || readEnvValue(options.env, 'MW_RID_ALLOW_EPHEMERAL_KEYS') === '1');
     if (!allowEphemeral) {
       throw new Error(
-        'Fail-closed: No signing key configured. Set MW_RID_SIGNING_KEY_PEM or MW_RID_ALLOW_EPHEMERAL_KEYS=1 for non-production.',
+        'Fail-closed: No signing key configured. Set MW_RID_SIGNING_KEY_PEM or MW_RID_ALLOW_EPHEMERAL_KEYS=1.',
       );
     }
-
     activeEntry = await generateRs256KeyEntry(nowMs);
   }
 
-  const previousPem = resolvePem(
-    options.previousSigningKeyPem ?? process.env.MW_RID_PREVIOUS_SIGNING_KEY_PEM,
-    options.previousSigningKeyPath ?? process.env.MW_RID_PREVIOUS_SIGNING_KEY_PATH,
+  const previousPem = normalizePem(
+    options.previousSigningKeyPem ?? readEnvValue(options.env, 'MW_RID_PREVIOUS_SIGNING_KEY_PEM'),
   );
-
   let previousEntry: SigningKeyEntry | null = null;
   if (previousPem && defaultGraceWindowSeconds > 0) {
     const candidate = await importRs256KeyEntry(
@@ -298,12 +334,15 @@ export async function createSigningKeyManager(
     }
   }
 
-  return new SigningKeyManager(activeEntry, previousEntry, defaultGraceWindowSeconds);
+  const manager = new SigningKeyManager(activeEntry, previousEntry, defaultGraceWindowSeconds, {
+    store: options.store,
+    keyEncryptionSecret,
+  });
+  await manager.persistToStore();
+  return manager;
 }
 
-export async function loadSigningKeys(
-  options: LoadSigningKeysOptions = {},
-): Promise<SigningKeySet> {
+export async function loadSigningKeys(options: LoadSigningKeysOptions = {}): Promise<SigningKeySet> {
   const manager = await createSigningKeyManager(options);
   return manager.getOidcJwks(options.nowMs ?? Date.now());
 }

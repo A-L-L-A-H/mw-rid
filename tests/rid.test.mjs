@@ -39,6 +39,36 @@ test('loadSigningKeys fails closed in production without PEM key', async () => {
   );
 });
 
+test('default mw-mylove client accepts port 4460 and rejects stale port 3002', async () => {
+  const running = await startRidServer({
+    port: 0,
+    host: '127.0.0.1',
+    dbPath: ':memory:',
+    nodeEnv: 'test',
+    signingKeyOptions: { nodeEnv: 'test', allowEphemeralKeys: true },
+  });
+
+  try {
+    const params = new URLSearchParams({
+      client_id: 'mw-mylove',
+      redirect_uri: 'http://127.0.0.1:4460/auth/callback',
+      response_type: 'code',
+      code_challenge: 'test-code-challenge',
+      code_challenge_method: 'S256',
+      scope: 'openid',
+    });
+    const accepted = await fetch(`${running.url}/auth?${params}`, { redirect: 'manual' });
+    assert.equal(accepted.status, 303);
+
+    params.set('redirect_uri', 'http://127.0.0.1:3002/auth/callback');
+    const rejected = await fetch(`${running.url}/auth?${params}`, { redirect: 'manual' });
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, 'invalid_redirect_uri');
+  } finally {
+    await running.close();
+  }
+});
+
 test('mw-rid full OIDC, PKCE S256, bootstrap, service principal, SDK verification, and outbox flow', async () => {
   const audience = 'urn:moonwitness:api';
   const running = await startRidServer({
@@ -264,7 +294,11 @@ test('mw-rid full OIDC, PKCE S256, bootstrap, service principal, SDK verificatio
     const outboxBody = await outboxResp.json();
     assert.ok(outboxBody.events.length >= 2);
     assert.ok(outboxBody.events.some((evt) => evt.event_type === 'account.created' && evt.subject === owner.sub));
-    assert.ok(outboxBody.events.some((evt) => evt.event_type === 'account.created' && evt.subject === spBody.client_id));
+    assert.ok(
+      outboxBody.events.some(
+        (evt) => evt.event_type === 'account.created' && evt.subject === spBody.client_id,
+      ),
+    );
 
     const firstEventId = outboxBody.events[0].id;
     const ackResp = await fetch(`${issuer}/api/outbox/${firstEventId}/ack`, { method: 'POST' });

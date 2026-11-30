@@ -1,26 +1,26 @@
-FROM node:24-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
 
-COPY package.json tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/rid-sdk/package.json packages/rid-sdk/tsconfig.json packages/rid-sdk/
 COPY apps/id/package.json apps/id/tsconfig.json apps/id/
 
-RUN npm install
+RUN npm ci
 
 COPY packages/rid-sdk/src packages/rid-sdk/src
 COPY apps/id/src apps/id/src
 
 RUN npm run build
 
-FROM node:24-alpine AS runtime
+FROM node:26-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 ENV MW_RID_PORT=4480
 
-COPY package.json ./
+COPY package.json package-lock.json ./
 COPY packages/rid-sdk/package.json packages/rid-sdk/
 COPY apps/id/package.json apps/id/
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 
 COPY --from=builder /app/packages/rid-sdk/dist packages/rid-sdk/dist
 COPY --from=builder /app/apps/id/dist apps/id/dist

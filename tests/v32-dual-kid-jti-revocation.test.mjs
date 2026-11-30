@@ -34,7 +34,9 @@ async function issueClientCredentialsToken(issuer, clientId, clientSecret) {
   return body.access_token;
 }
 
-test('SigningKeyManager supports dual-kid overlapping RS256 rotation and grace expiration without leaking private fields', async () => {
+test(
+  'SigningKeyManager rotates dual-kid RS256 keys and expires grace keys',
+  async () => {
   const t0 = 1_700_000_000_000;
   const manager = await createSigningKeyManager({
     nodeEnv: 'test',
@@ -81,13 +83,15 @@ test('SigningKeyManager supports dual-kid overlapping RS256 rotation and grace e
   assert.equal(manager.getPreviousKid(t0 + 130_001), null);
 });
 
-test('JtiRevocationService persists revocations in SQLite, is idempotent, supports cursor delta sync, and prunes expired entries', () => {
+test(
+  'JtiRevocationService persists, syncs, and prunes revocations',
+  async () => {
   const db = new IdentityDatabase(':memory:');
   try {
     const service = createJtiRevocationService(db);
     const nowEpoch = 1_800_000_000;
 
-    const first = service.revoke({
+    const first = await service.revoke({
       jti: 'jti-alpha-001',
       kid: 'kid-v1',
       sub: 'sp_worker_1',
@@ -100,14 +104,14 @@ test('JtiRevocationService persists revocations in SQLite, is idempotent, suppor
     assert.equal(first.revocation.kid, 'kid-v1');
 
     // Idempotent duplicate revoke returns existing record without creating a duplicate
-    const duplicate = service.revoke({
+    const duplicate = await service.revoke({
       jti: 'jti-alpha-001',
       reason: 'retry_call',
     });
     assert.equal(duplicate.created, false);
     assert.equal(duplicate.revocation.seq, 1);
 
-    const second = service.revoke({
+    const second = await service.revoke({
       jti: 'jti-beta-002',
       kid: 'kid-v2',
       sub: 'sp_worker_2',
@@ -117,21 +121,21 @@ test('JtiRevocationService persists revocations in SQLite, is idempotent, suppor
     assert.equal(second.created, true);
     assert.equal(second.revocation.seq, 2);
 
-    assert.equal(service.isRevoked('jti-alpha-001'), true);
-    assert.equal(service.isRevoked('jti-beta-002'), true);
-    assert.equal(service.isRevoked('jti-unknown'), false);
+    assert.equal(await service.isRevoked('jti-alpha-001'), true);
+    assert.equal(await service.isRevoked('jti-beta-002'), true);
+    assert.equal(await service.isRevoked('jti-unknown'), false);
 
     // Sync active (non-expired) vs includeExpired
-    const activeSync = service.sync({ nowEpochSeconds: nowEpoch });
+    const activeSync = await service.sync({ nowEpochSeconds: nowEpoch });
     assert.equal(activeSync.revocations.length, 1);
     assert.equal(activeSync.revocations[0].jti, 'jti-alpha-001');
     assert.equal(activeSync.cursor, 1);
 
-    const fullSync = service.sync({ includeExpired: true, nowEpochSeconds: nowEpoch });
+    const fullSync = await service.sync({ includeExpired: true, nowEpochSeconds: nowEpoch });
     assert.equal(fullSync.revocations.length, 2);
     assert.equal(fullSync.cursor, 2);
 
-    const deltaSync = service.sync({
+    const deltaSync = await service.sync({
       since: 1,
       includeExpired: true,
       nowEpochSeconds: nowEpoch,
@@ -141,16 +145,18 @@ test('JtiRevocationService persists revocations in SQLite, is idempotent, suppor
     assert.equal(deltaSync.cursor, 2);
 
     // Prune expired
-    const prunedCount = service.pruneExpired(nowEpoch);
+    const prunedCount = await service.pruneExpired(nowEpoch);
     assert.equal(prunedCount, 1);
-    assert.equal(service.isRevoked('jti-beta-002'), false);
-    assert.equal(service.isRevoked('jti-alpha-001'), true);
+    assert.equal(await service.isRevoked('jti-beta-002'), false);
+    assert.equal(await service.isRevoked('jti-alpha-001'), true);
   } finally {
-    db.close();
+    await db.close();
   }
 });
 
-test('End-to-end V32: dual-kid overlapping JWKS key rotation + SQLite jti revocation sync/check across active and previous kid', async () => {
+test(
+  'End-to-end V32: key rotation and JTI revocation sync across kids',
+  async () => {
   clearJwksCache();
   const running = await startRidServer({
     port: 0,

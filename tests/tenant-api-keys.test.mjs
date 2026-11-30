@@ -4,13 +4,15 @@ import { startRidServer } from '../apps/id/dist/server.js';
 import { IdentityDatabase } from '../apps/id/dist/storage/sqlite.js';
 import { createTenantApiKeyService } from '../apps/id/dist/services/tenant-api-keys.js';
 
-test('TenantApiKeyService stores SHA-256 hash only, verifies scopes, updates last_used_at, and enforces expiry/revocation/isolation', () => {
+test(
+  'TenantApiKeyService validates scopes, usage, expiry, revocation, and isolation',
+  async () => {
   const db = new IdentityDatabase(':memory:');
   try {
     const service = createTenantApiKeyService(db);
     const t0 = 1_700_000_000_000;
 
-    const createdA = service.createKey({
+    const createdA = await service.createKey({
       tenantId: 'tenant-alpha',
       name: 'ci-runner',
       scopes: ['api:read', 'ci:trigger', 'api:read'],
@@ -27,32 +29,32 @@ test('TenantApiKeyService stores SHA-256 hash only, verifies scopes, updates las
     assert.equal('secret_hash' in createdA.key, false);
 
     // Plaintext key MUST NOT be stored anywhere in SQLite
-    const rawRow = db.findTenantApiKeyById(createdA.key.id);
+    const rawRow = await db.findTenantApiKeyById(createdA.key.id);
     assert.ok(rawRow);
     assert.notEqual(rawRow.secret_hash, createdA.apiKey);
     assert.equal(rawRow.secret_hash.length, 64);
-    assert.equal(JSON.stringify(db.listOutboxEvents(false)).includes(createdA.apiKey), false);
+    assert.equal(JSON.stringify(await db.listOutboxEvents(false)).includes(createdA.apiKey), false);
 
     // Second tenant key for isolation
-    const createdB = service.createKey({
+    const createdB = await service.createKey({
       tenantId: 'tenant-beta',
       name: 'billing-worker',
       scopes: ['billing:write'],
       nowMs: t0,
     });
 
-    const listAlpha = service.listKeys('tenant-alpha');
+    const listAlpha = await service.listKeys('tenant-alpha');
     assert.equal(listAlpha.length, 1);
     assert.equal(listAlpha[0].id, createdA.key.id);
     assert.equal('secret_hash' in listAlpha[0], false);
 
-    const listBeta = service.listKeys('tenant-beta');
+    const listBeta = await service.listKeys('tenant-beta');
     assert.equal(listBeta.length, 1);
     assert.equal(listBeta[0].id, createdB.key.id);
 
     // Verify valid key updates last_used_at
     const tVerify = t0 + 60_000;
-    const verified = service.verifyKey(createdA.apiKey, tVerify);
+    const verified = await service.verifyKey(createdA.apiKey, tVerify);
     assert.deepEqual(verified, {
       valid: true,
       id: createdA.key.id,
@@ -62,32 +64,32 @@ test('TenantApiKeyService stores SHA-256 hash only, verifies scopes, updates las
       scopes: ['api:read', 'ci:trigger'],
     });
 
-    const afterUse = db.findTenantApiKeyById(createdA.key.id);
+    const afterUse = await db.findTenantApiKeyById(createdA.key.id);
     assert.equal(afterUse.last_used_at, new Date(tVerify).toISOString());
 
     // Expired key rejected
-    const expired = service.verifyKey(createdA.apiKey, t0 + 7 * 86_400_000 + 1);
+    const expired = await service.verifyKey(createdA.apiKey, t0 + 7 * 86_400_000 + 1);
     assert.deepEqual(expired, { valid: false, reason: 'expired' });
 
     // Invalid format & unknown key rejected
-    assert.deepEqual(service.verifyKey('not_a_key'), { valid: false, reason: 'invalid_format' });
+    assert.deepEqual(await service.verifyKey('not_a_key'), { valid: false, reason: 'invalid_format' });
     assert.deepEqual(
-      service.verifyKey('mw_k_001122334455_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+      await service.verifyKey('mw_k_001122334455_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
       { valid: false, reason: 'not_found' },
     );
 
     // Tenant-scoped revocation prevents cross-tenant revoke
-    assert.equal(service.revokeKey(createdA.key.id, 'tenant-beta'), false);
-    assert.equal(service.revokeKey(createdA.key.id, 'tenant-alpha'), true);
-    assert.equal(service.revokeKey(createdA.key.id, 'tenant-alpha'), false);
+    assert.equal(await service.revokeKey(createdA.key.id, 'tenant-beta'), false);
+    assert.equal(await service.revokeKey(createdA.key.id, 'tenant-alpha'), true);
+    assert.equal(await service.revokeKey(createdA.key.id, 'tenant-alpha'), false);
 
     // Revoked key rejected
-    assert.deepEqual(service.verifyKey(createdA.apiKey, t0 + 120_000), {
+    assert.deepEqual(await service.verifyKey(createdA.apiKey, t0 + 120_000), {
       valid: false,
       reason: 'revoked',
     });
   } finally {
-    db.close();
+    await db.close();
   }
 });
 

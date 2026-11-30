@@ -1,23 +1,13 @@
 import {
   createRemoteJWKSet,
+  customFetch,
   jwtVerify,
   type JWTPayload,
   type JWTHeaderParameters,
 } from 'jose';
 import { checkJtiRevoked, type RevocationSyncClient } from './revocation.js';
 
-const ALLOWED_ASYMMETRIC_ALGS = [
-  'RS256',
-  'RS384',
-  'RS512',
-  'PS256',
-  'PS384',
-  'PS512',
-  'ES256',
-  'ES384',
-  'ES512',
-  'EdDSA',
-] as const;
+const ALLOWED_ACCESS_TOKEN_ALGS = ['RS256'] as const;
 
 export interface VerifyAccessTokenOptions {
   token: string;
@@ -102,10 +92,16 @@ export async function verifyAccessToken(
     throw new Error('Access token must be a non-empty string');
   }
 
-  const jwks = getRemoteJwks(jwksUri, {
-    cooldownDurationMs: options.jwksCooldownDurationMs,
-    cacheMaxAgeMs: options.jwksCacheMaxAgeMs,
-  });
+  const jwks = options.fetchImpl
+    ? createRemoteJWKSet(new URL(jwksUri), {
+        cooldownDuration: options.jwksCooldownDurationMs,
+        cacheMaxAge: options.jwksCacheMaxAgeMs,
+        [customFetch]: options.fetchImpl,
+      })
+    : getRemoteJwks(jwksUri, {
+        cooldownDurationMs: options.jwksCooldownDurationMs,
+        cacheMaxAgeMs: options.jwksCacheMaxAgeMs,
+      });
 
   if (options.forceJwksRefresh) {
     await jwks.reload();
@@ -114,7 +110,7 @@ export async function verifyAccessToken(
   const verification = await jwtVerify(token, jwks, {
     issuer,
     audience,
-    algorithms: [...ALLOWED_ASYMMETRIC_ALGS],
+    algorithms: [...ALLOWED_ACCESS_TOKEN_ALGS],
   });
 
   const { payload, protectedHeader } = verification;
@@ -139,6 +135,11 @@ export async function verifyAccessToken(
     throw new Error('Access token must contain a numeric exp claim');
   }
 
+  const jti = typeof payload.jti === 'string' ? payload.jti.trim() : '';
+  if (!jti) {
+    throw new Error('Access token must contain a non-empty jti claim');
+  }
+
   const needsRevocationCheck = Boolean(
     options.requireJti ||
       options.revokedJtis ||
@@ -148,11 +149,6 @@ export async function verifyAccessToken(
   );
 
   if (needsRevocationCheck) {
-    const jti = typeof payload.jti === 'string' ? payload.jti.trim() : '';
-    if (!jti) {
-      throw new Error('Access token must contain a non-empty jti claim');
-    }
-
     if (options.revokedJtis?.has(jti)) {
       throw new Error(`Access token jti is revoked: ${jti}`);
     }

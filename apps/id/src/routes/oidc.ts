@@ -1,0 +1,141 @@
+import { Hono } from 'hono';
+import { OidcError } from '../oidc/types.js';
+import { readFormOrJson, readJsonBodySafe, type RidAppServices } from './context.js';
+
+function handleOidcError(err: unknown, defaultStatus: 400 | 401 | 404 = 400): { body: Record<string, string>; status: 400 | 401 | 404 } | null {
+  if (!(err instanceof OidcError)) {
+    return null;
+  }
+  const status = err.error === 'invalid_credentials' ? 401 : (err.statusCode as 400 | 401 | 404) || defaultStatus;
+  return { body: { error: err.error, error_description: err.errorDescription }, status };
+}
+
+function registerDiscoveryRoute(app: Hono, svc: RidAppServices): void {
+  app.get('/.well-known/openid-configuration', (c) =>
+    c.json(svc.oidcEngine.getDiscoveryDocument(), 200, { 'cache-control': 'no-store' }),
+  );
+}
+
+function registerJwksRoute(app: Hono, svc: RidAppServices): void {
+  app.get('/jwks', (c) => {
+    const publicJwks = svc.keyManager.getPublicJwks();
+    return c.body(JSON.stringify(publicJwks), 200, {
+      'content-type': 'application/jwk-set+json; charset=utf-8',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
+    });
+  });
+}
+
+function registerAuthStartRoute(app: Hono, svc: RidAppServices): void {
+  app.get('/auth', async (c) => {
+    try {
+      const result = await svc.oidcEngine.startAuthorization(new URL(c.req.url).searchParams);
+      c.header('set-cookie', `_mw_rid_uid=${result.uid}; Path=/; HttpOnly; SameSite=Lax`);
+      return c.redirect(result.redirectTo, 303);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerAuthResumeRoute(app: Hono, svc: RidAppServices): void {
+  app.get('/auth/:uid', async (c) => {
+    try {
+      const target = await svc.oidcEngine.resumeAuthorization(c.req.param('uid'));
+      return c.redirect(target, 303);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
+  app.get('/interaction/:uid', async (c) => {
+    try {
+      const details = await svc.oidcEngine.getInteraction(c.req.param('uid'));
+      return c.json({
+        uid: details.uid,
+        prompt: 'login',
+        client_id: details.params.client_id,
+        login_url: `/interaction/${details.uid}/login`,
+      });
+    } catch (err) {
+      const mapped = handleOidcError(err, 404);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post('/interaction/:uid/login', async (c) => {
+    try {
+      const body = await readJsonBodySafe(c.req.raw);
+      const result = await svc.oidcEngine.submitInteractionLogin(
+        c.req.param('uid'),
+        String(body.username ?? '').trim(),
+        String(body.password ?? ''),
+      );
+      return c.redirect(result.redirectTo, 303);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerTokenRoute(app: Hono, svc: RidAppServices): void {
+  app.post('/token', async (c) => {
+    try {
+      const form = await readFormOrJson(c.req.raw);
+      const grantType = (form.get('grant_type') ?? '').trim();
+      const authHeader = c.req.header('authorization');
+      if (grantType === 'authorization_code') {
+        return c.json(await svc.oidcEngine.exchangeAuthorizationCode(form), 200);
+      }
+      if (grantType === 'refresh_token') {
+        return c.json(await svc.oidcEngine.exchangeRefreshToken(form), 200);
+      }
+      if (grantType === 'client_credentials') {
+        return c.json(await svc.oidcEngine.exchangeClientCredentials(form, authHeader), 200);
+      }
+      throw new OidcError('unsupported_grant_type', `Unsupported grant_type: ${grantType || 'missing'}`);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerUserInfoAndRevocationRoutes(app: Hono, svc: RidAppServices): void {
+  app.get('/me', async (c) => {
+    try {
+      return c.json(await svc.oidcEngine.getUserInfo(c.req.header('authorization')), 200);
+    } catch (err) {
+      const mapped = handleOidcError(err, 401);
+      if (mapped) return c.json(mapped.body, 401);
+      throw err;
+    }
+  });
+
+  app.post('/token/revocation', async (c) => {
+    const form = await readFormOrJson(c.req.raw);
+    await svc.oidcEngine.revokeToken(form.get('token') ?? '');
+    return c.json({ revoked: true }, 200);
+  });
+}
+
+export function registerOidcRoutes(app: Hono, svc: RidAppServices): void {
+  registerDiscoveryRoute(app, svc);
+  registerJwksRoute(app, svc);
+  registerAuthStartRoute(app, svc);
+  registerAuthResumeRoute(app, svc);
+  registerInteractionRoutes(app, svc);
+  registerTokenRoute(app, svc);
+  registerUserInfoAndRevocationRoutes(app, svc);
+}

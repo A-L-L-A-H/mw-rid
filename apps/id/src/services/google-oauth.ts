@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { AccountRecord, IdentityDatabase } from '../storage/sqlite.js';
+import { readEnvValue, type RidWorkerEnv } from '../config.js';
+import type { AccountRecord, IdentityStore } from '../storage/types.js';
 
 export const DEFAULT_GOOGLE_STATE_TTL_MS = 10 * 60 * 1000;
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -18,6 +19,7 @@ export interface GoogleOAuthConfig {
   authBaseUrl?: string;
   tokenUrl?: string;
   userInfoUrl?: string;
+  env?: RidWorkerEnv;
 }
 
 export interface GoogleUserProfile {
@@ -53,20 +55,13 @@ export interface GoogleAuthUrlResult {
 }
 
 export type GoogleStateVerifyResult =
-  | {
-      valid: true;
-      nonce: string;
-      exp: number;
-    }
-  | {
-      valid: false;
-      reason: 'invalid_state' | 'invalid_signature' | 'expired';
-    };
+  | { valid: true; nonce: string; exp: number }
+  | { valid: false; reason: 'invalid_state' | 'invalid_signature' | 'expired' };
 
 export interface GoogleCallbackInput {
   code: string;
   state: string;
-  identityDb: IdentityDatabase;
+  identityDb: IdentityStore;
   nowMs?: number;
 }
 
@@ -94,6 +89,41 @@ export class GoogleOAuthError extends Error {
   }
 }
 
+function assertValidProfileString(value: string | undefined, field: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new GoogleOAuthError('invalid_google_profile', `Google profile is missing ${field}.`, 401);
+  }
+  return value.trim();
+}
+
+function assertGoogleProfile(
+  profile: Partial<GoogleUserProfile>,
+  allowedHostedDomain?: string,
+
+): string | undefined {
+  if (typeof profile.sub !== 'string' || profile.sub.trim().length === 0) {
+    throw new GoogleOAuthError('invalid_google_profile', 'Google profile is missing sub.', 401);
+  }
+  if (typeof profile.email !== 'string' || profile.email.trim().length === 0) {
+    throw new GoogleOAuthError('invalid_google_profile', 'Google profile is missing email.', 401);
+  }
+  if (profile.email_verified !== true) {
+    throw new GoogleOAuthError('email_not_verified', 'Google account email_verified must be true.', 401);
+  }
+  const normalizedHd =
+    typeof profile.hd === 'string' && profile.hd.trim().length > 0
+      ? profile.hd.trim().toLowerCase()
+      : undefined;
+  if (allowedHostedDomain && normalizedHd !== allowedHostedDomain) {
+    throw new GoogleOAuthError(
+      'hosted_domain_forbidden',
+      `Google hosted domain does not match required domain (${allowedHostedDomain}).`,
+      403,
+    );
+  }
+  return normalizedHd;
+}
+
 export class GoogleOAuthService {
   private readonly clientId: string;
   private readonly clientSecret: string;
@@ -107,21 +137,25 @@ export class GoogleOAuthService {
   private readonly userInfoUrl: string;
 
   constructor(options: GoogleOAuthConfig = {}) {
-    const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? 'development';
-    this.clientId = (options.clientId ?? process.env.MW_RID_GOOGLE_CLIENT_ID ?? '').trim();
-    this.clientSecret = (options.clientSecret ?? process.env.MW_RID_GOOGLE_CLIENT_SECRET ?? '').trim();
-    this.redirectUri = (options.redirectUri ?? process.env.MW_RID_GOOGLE_REDIRECT_URI ?? '').trim();
+    const nodeEnv = options.nodeEnv ?? readEnvValue(options.env, 'NODE_ENV') ?? 'development';
+    this.clientId = (options.clientId ?? readEnvValue(options.env, 'MW_RID_GOOGLE_CLIENT_ID') ?? '').trim();
+    this.clientSecret = (
+      options.clientSecret ??
+      readEnvValue(options.env, 'MW_RID_GOOGLE_CLIENT_SECRET') ??
+      ''
+    ).trim();
+    this.redirectUri = (
+      options.redirectUri ??
+      readEnvValue(options.env, 'MW_RID_GOOGLE_REDIRECT_URI') ??
+      ''
+    ).trim();
 
     const configuredStateSecret =
       options.stateSecret !== undefined
         ? options.stateSecret
-        : (process.env.MW_RID_GOOGLE_STATE_SECRET ?? '');
+        : (readEnvValue(options.env, 'MW_RID_GOOGLE_STATE_SECRET') ?? '');
 
-    if (
-      nodeEnv === 'production' &&
-      this.isConfigured() &&
-      configuredStateSecret.trim().length === 0
-    ) {
+    if (nodeEnv === 'production' && this.isConfigured() && configuredStateSecret.trim().length === 0) {
       throw new Error(
         'Fail-closed: MW_RID_GOOGLE_STATE_SECRET is required in production when Google OAuth is configured.',
       );
@@ -132,7 +166,11 @@ export class GoogleOAuthService {
         ? configuredStateSecret.trim()
         : randomBytes(32).toString('base64url');
 
-    const rawHd = (options.allowedHostedDomain ?? process.env.MW_RID_GOOGLE_HOSTED_DOMAIN ?? '').trim();
+    const rawHd = (
+      options.allowedHostedDomain ??
+      readEnvValue(options.env, 'MW_RID_GOOGLE_HOSTED_DOMAIN') ??
+      ''
+    ).trim();
     this.allowedHostedDomain = rawHd.length > 0 ? rawHd.toLowerCase() : null;
     this.stateTtlMs = options.stateTtlMs ?? DEFAULT_GOOGLE_STATE_TTL_MS;
     if (!Number.isFinite(this.stateTtlMs) || this.stateTtlMs <= 0) {
@@ -150,21 +188,15 @@ export class GoogleOAuthService {
 
   public buildAuthorizationUrl(input: GoogleAuthUrlInput = {}): GoogleAuthUrlResult {
     if (!this.isConfigured()) {
-      throw new GoogleOAuthError(
-        'google_oauth_not_configured',
-        'Google OAuth is not configured.',
-        503,
-      );
+      throw new GoogleOAuthError('google_oauth_not_configured', 'Google OAuth is not configured.', 503);
     }
 
     const nowMs = input.nowMs ?? Date.now();
     const exp = nowMs + this.stateTtlMs;
     const nonce = (input.nonce ?? randomBytes(16).toString('base64url')).trim();
-    const payload: GoogleStatePayload = { nonce, exp };
-    const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const encodedPayload = Buffer.from(JSON.stringify({ nonce, exp }), 'utf8').toString('base64url');
     const signingInput = `v1.${encodedPayload}`;
-    const signature = this.sign(signingInput);
-    const state = `${signingInput}.${signature}`;
+    const state = `${signingInput}.${this.sign(signingInput)}`;
 
     const authUrl = new URL(this.authBaseUrl);
     authUrl.searchParams.set('client_id', this.clientId);
@@ -182,26 +214,19 @@ export class GoogleOAuthService {
       authUrl.searchParams.set('hd', this.allowedHostedDomain);
     }
 
-    return {
-      url: authUrl.toString(),
-      state,
-      expiresAt: new Date(exp).toISOString(),
-    };
+    return { url: authUrl.toString(), state, expiresAt: new Date(exp).toISOString() };
   }
 
   public verifyState(state: string, nowMs: number = Date.now()): GoogleStateVerifyResult {
     if (typeof state !== 'string' || state.trim().length === 0) {
       return { valid: false, reason: 'invalid_state' };
     }
-
     const parts = state.split('.');
     if (parts.length !== 3 || parts[0] !== 'v1' || !parts[1] || !parts[2]) {
       return { valid: false, reason: 'invalid_state' };
     }
-
     const [, encodedPayload, providedSig] = parts;
-    const expectedSig = this.sign(`v1.${encodedPayload}`);
-    if (!this.constantTimeEqualBase64Url(providedSig, expectedSig)) {
+    if (!this.constantTimeEqualBase64Url(providedSig, this.sign(`v1.${encodedPayload}`))) {
       return { valid: false, reason: 'invalid_signature' };
     }
 
@@ -221,23 +246,13 @@ export class GoogleOAuthService {
     if (nowMs > payload.exp) {
       return { valid: false, reason: 'expired' };
     }
-
-    return {
-      valid: true,
-      nonce: payload.nonce,
-      exp: payload.exp,
-    };
+    return { valid: true, nonce: payload.nonce, exp: payload.exp };
   }
 
   public async exchangeCode(code: string): Promise<GoogleTokenResponse> {
     if (!this.isConfigured()) {
-      throw new GoogleOAuthError(
-        'google_oauth_not_configured',
-        'Google OAuth is not configured.',
-        503,
-      );
+      throw new GoogleOAuthError('google_oauth_not_configured', 'Google OAuth is not configured.', 503);
     }
-
     const trimmedCode = code.trim();
     if (!trimmedCode) {
       throw new GoogleOAuthError('invalid_code', 'Authorization code is required.', 400);
@@ -245,9 +260,7 @@ export class GoogleOAuthService {
 
     const response = await this.fetchImpl(this.tokenUrl, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-      },
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
         code: trimmedCode,
         client_id: this.clientId,
@@ -274,7 +287,6 @@ export class GoogleOAuthService {
         502,
       );
     }
-
     return tokenPayload as GoogleTokenResponse;
   }
 
@@ -286,9 +298,7 @@ export class GoogleOAuthService {
 
     const response = await this.fetchImpl(this.userInfoUrl, {
       method: 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-      },
+      headers: { authorization: `Bearer ${token}` },
     });
 
     if (!response.ok) {
@@ -301,36 +311,15 @@ export class GoogleOAuthService {
     }
 
     const rawProfile = (await response.json()) as Partial<GoogleUserProfile>;
-    if (typeof rawProfile.sub !== 'string' || rawProfile.sub.trim().length === 0) {
-      throw new GoogleOAuthError('invalid_google_profile', 'Google profile is missing sub.', 401);
-    }
-    if (typeof rawProfile.email !== 'string' || rawProfile.email.trim().length === 0) {
-      throw new GoogleOAuthError('invalid_google_profile', 'Google profile is missing email.', 401);
-    }
-    if (rawProfile.email_verified !== true) {
-      throw new GoogleOAuthError(
-        'email_not_verified',
-        'Google account email_verified must be true.',
-        401,
-      );
-    }
+    return this.validateProfile(rawProfile);
+  }
 
-    const normalizedHd =
-      typeof rawProfile.hd === 'string' && rawProfile.hd.trim().length > 0
-        ? rawProfile.hd.trim().toLowerCase()
-        : undefined;
-
-    if (this.allowedHostedDomain && normalizedHd !== this.allowedHostedDomain) {
-      throw new GoogleOAuthError(
-        'hosted_domain_forbidden',
-        `Google hosted domain does not match required domain (${this.allowedHostedDomain}).`,
-        403,
-      );
-    }
+  private validateProfile(rawProfile: Partial<GoogleUserProfile>): GoogleUserProfile {
+    const normalizedHd = assertGoogleProfile(rawProfile, this.allowedHostedDomain ?? undefined);
 
     return {
-      sub: rawProfile.sub.trim(),
-      email: rawProfile.email.trim().toLowerCase(),
+      sub: assertValidProfileString(rawProfile.sub, 'sub'),
+      email: assertValidProfileString(rawProfile.email, 'email').toLowerCase(),
       email_verified: true,
       name: typeof rawProfile.name === 'string' ? rawProfile.name.trim() : undefined,
       given_name: typeof rawProfile.given_name === 'string' ? rawProfile.given_name.trim() : undefined,
@@ -355,12 +344,11 @@ export class GoogleOAuthService {
     const profile = await this.fetchUserInfo(tokenResponse.access_token);
 
     try {
-      const upserted = input.identityDb.upsertGoogleAccount({
+      const upserted = await input.identityDb.upsertGoogleAccount({
         googleSub: profile.sub,
         email: profile.email,
         name: profile.name,
       });
-
       return {
         account: upserted.account,
         profile,
