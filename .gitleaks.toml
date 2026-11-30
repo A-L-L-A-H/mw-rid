@@ -1,0 +1,4 @@
+title = "mw-rid gitleaks config"
+
+[extend]
+useDefault = true
