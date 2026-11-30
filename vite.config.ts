@@ -10,4 +10,14 @@ export default defineConfig({
       input: 'apps/id/client/index.html',
     },
   },
+  server: {
+    proxy: {
+      '/api': 'http://127.0.0.1:8787',
+      '/interaction': 'http://127.0.0.1:8787',
+      '/auth': 'http://127.0.0.1:8787',
+      '/token': 'http://127.0.0.1:8787',
+      '/jwks': 'http://127.0.0.1:8787',
+      '/me': 'http://127.0.0.1:8787',
+    },
+  },
 });

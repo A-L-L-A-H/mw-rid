@@ -8,7 +8,8 @@
   },
   "workspaces": [
     "packages/rid-sdk",
-    "apps/id"
+    "apps/id",
+    "../mw-design/packages/ui"
   ],
   "scripts": {
     "build": "npm run build --workspace=@moonwitness/rid-sdk && npm run build --workspace=@moonwitness/rid-server && npm run build:client",

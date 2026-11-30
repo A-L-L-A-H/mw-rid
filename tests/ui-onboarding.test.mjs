@@ -56,12 +56,16 @@ test('GET /login and GET /setup return HTML, and /auth interaction redirects to 
     const setup = await fetch(`${running.url}/setup`);
     assert.equal(setup.status, 200);
     assert.match(setup.headers.get('content-type') ?? '', /text\/html/);
-    assert.match(await setup.text(), /Set up your identity provider/);
+    const setupHtml = await setup.text();
+    assert.match(setupHtml, /<div id="root"><\/div>/);
+    assert.match(setupHtml, /<script type="module" src="\/assets\/main\.js"><\/script>/);
 
     const login = await fetch(`${running.url}/login`);
     assert.equal(login.status, 200);
     assert.match(login.headers.get('content-type') ?? '', /text\/html/);
-    assert.match(await login.text(), /Sign in/);
+    const loginHtml = await login.text();
+    assert.match(loginHtml, /<div id="root"><\/div>/);
+    assert.match(loginHtml, /<script type="module" src="\/assets\/main\.js"><\/script>/);
 
     const bootstrap = await fetch(`${running.url}/api/bootstrap`, {
       method: 'POST',
