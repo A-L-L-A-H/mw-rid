@@ -1,8 +1,13 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { OidcError } from '../oidc/types.js';
 import { readFormOrJson, readJsonBodySafe, type RidAppServices } from './context.js';
+import { renderShell } from './ui.js';
 
-function handleOidcError(err: unknown, defaultStatus: 400 | 401 | 404 = 400): { body: Record<string, string>; status: 400 | 401 | 404 } | null {
+function handleOidcError(
+  err: unknown,
+  defaultStatus: 400 | 401 | 404 = 400,
+): { body: Record<string, string>; status: 400 | 401 | 404 } | null {
   if (!(err instanceof OidcError)) {
     return null;
   }
@@ -54,22 +59,30 @@ function registerAuthResumeRoute(app: Hono, svc: RidAppServices): void {
   });
 }
 
+async function handleInteractionGet(c: Context, svc: RidAppServices): Promise<Response> {
+  const acceptsHtml = (c.req.header('accept') ?? '').includes('text/html');
+  if (acceptsHtml) {
+    return c.html(renderShell('Sign in'));
+  }
+  const uid = c.req.param('uid');
+  if (!uid) return c.json({ error: 'invalid_request', error_description: 'Missing interaction uid.' }, 400);
+  try {
+    const details = await svc.oidcEngine.getInteraction(uid);
+    return c.json({
+      uid: details.uid,
+      prompt: 'login',
+      client_id: details.params.client_id,
+      login_url: `/interaction/${details.uid}/login`,
+    });
+  } catch (err) {
+    const mapped = handleOidcError(err, 404);
+    if (mapped) return c.json(mapped.body, mapped.status);
+    throw err;
+  }
+}
+
 function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
-  app.get('/interaction/:uid', async (c) => {
-    try {
-      const details = await svc.oidcEngine.getInteraction(c.req.param('uid'));
-      return c.json({
-        uid: details.uid,
-        prompt: 'login',
-        client_id: details.params.client_id,
-        login_url: `/interaction/${details.uid}/login`,
-      });
-    } catch (err) {
-      const mapped = handleOidcError(err, 404);
-      if (mapped) return c.json(mapped.body, mapped.status);
-      throw err;
-    }
-  });
+  app.get('/interaction/:uid', (c) => handleInteractionGet(c, svc));
 
   app.post('/interaction/:uid/login', async (c) => {
     try {
@@ -79,7 +92,65 @@ function registerInteractionRoutes(app: Hono, svc: RidAppServices): void {
         String(body.username ?? '').trim(),
         String(body.password ?? ''),
       );
+      const wantsJson = c.req.header('accept')?.includes('application/json');
+      if (wantsJson) {
+        return c.json({ redirectTo: result.redirectTo }, 200);
+      }
       return c.redirect(result.redirectTo, 303);
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) {
+        const wantsJson = c.req.header('accept')?.includes('application/json');
+        if (wantsJson) {
+          return c.json(mapped.body, mapped.status);
+        }
+      }
+      throw err;
+    }
+  });
+}
+
+function registerDeviceAuthorizationRoute(app: Hono, svc: RidAppServices): void {
+  app.post('/device_authorization', async (c) => {
+    try {
+      const form = await readFormOrJson(c.req.raw);
+      return c.json(await svc.oidcEngine.startDeviceAuthorization(form), 200, { 'cache-control': 'no-store' });
+    } catch (err) {
+      const mapped = handleOidcError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+}
+
+function registerDeviceApprovalRoutes(app: Hono, svc: RidAppServices): void {
+  app.get('/device', (c) => c.html(renderShell('Device sign in')));
+
+  app.post('/device', async (c) => {
+    try {
+      const form = await readFormOrJson(c.req.raw);
+      const userCode = (form.get('user_code') ?? '').trim().toUpperCase();
+      const action = (form.get('action') ?? 'approve').trim();
+      if (!userCode) {
+        return c.json({ error: 'invalid_request', error_description: 'user_code is required.' }, 400);
+      }
+      const pending = await svc.oidcEngine.getPendingDeviceAuthorization(userCode);
+      if (!pending) {
+        return c.json({ error: 'expired_token', error_description: 'Device request is invalid or expired.' }, 404);
+      }
+      if (action === 'deny') {
+        const denied = await svc.oidcEngine.denyDeviceAuthorization(userCode);
+        return c.json({ status: denied ? 'denied' : 'unknown_request' }, 200);
+      }
+      const approved = await svc.oidcEngine.loginAndApproveDeviceAuthorization(
+        userCode,
+        (form.get('username') ?? '').trim(),
+        String(form.get('password') ?? ''),
+      );
+      if (!approved) {
+        return c.json({ error: 'invalid_request', error_description: 'Device request is invalid or expired.' }, 404);
+      }
+      return c.json({ status: 'approved', client_id: pending.clientId, scope: pending.scope }, 200);
     } catch (err) {
       const mapped = handleOidcError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
@@ -102,6 +173,9 @@ function registerTokenRoute(app: Hono, svc: RidAppServices): void {
       }
       if (grantType === 'client_credentials') {
         return c.json(await svc.oidcEngine.exchangeClientCredentials(form, authHeader), 200);
+      }
+      if (grantType === 'urn:ietf:params:oauth:grant-type:device_code') {
+        return c.json(await svc.oidcEngine.exchangeDeviceCode(form), 200);
       }
       throw new OidcError('unsupported_grant_type', `Unsupported grant_type: ${grantType || 'missing'}`);
     } catch (err) {
@@ -136,6 +210,8 @@ export function registerOidcRoutes(app: Hono, svc: RidAppServices): void {
   registerAuthStartRoute(app, svc);
   registerAuthResumeRoute(app, svc);
   registerInteractionRoutes(app, svc);
+  registerDeviceAuthorizationRoute(app, svc);
+  registerDeviceApprovalRoutes(app, svc);
   registerTokenRoute(app, svc);
   registerUserInfoAndRevocationRoutes(app, svc);
 }

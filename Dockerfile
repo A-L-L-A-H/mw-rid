@@ -2,6 +2,7 @@ FROM node:26-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json tsconfig.base.json ./
+COPY vite.config.ts ./
 COPY packages/rid-sdk/package.json packages/rid-sdk/tsconfig.json packages/rid-sdk/
 COPY apps/id/package.json apps/id/tsconfig.json apps/id/
 
@@ -9,6 +10,7 @@ RUN npm ci
 
 COPY packages/rid-sdk/src packages/rid-sdk/src
 COPY apps/id/src apps/id/src
+COPY apps/id/client apps/id/client
 
 RUN npm run build
 

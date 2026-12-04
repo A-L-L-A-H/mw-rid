@@ -15,10 +15,26 @@ import {
 import {
   OidcError,
   type AuthorizationCodeRecord,
+  type DeviceCodeRecord,
   type InteractionRecord,
   type OidcClientMetadata,
   type RefreshTokenRecord,
 } from './types.js';
+
+const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code';
+const DEVICE_AUTHORIZATION_DEFAULT_INTERVAL = 5;
+const DEVICE_CODE_TTL_SECONDS = 600;
+const USER_CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
+
+function generateUserCode(): string {
+  const bytes = randomBytes(8);
+  let code = '';
+  for (let i = 0; i < 8; i++) {
+    if (i === 4) code += '-';
+    code += USER_CODE_ALPHABET[bytes[i] % USER_CODE_ALPHABET.length];
+  }
+  return code;
+}
 
 export interface OidcEngineOptions {
   issuer: string;
@@ -107,7 +123,9 @@ export class OidcEngine {
       userinfo_endpoint: `${base}/me`,
       revocation_endpoint: `${base}/token/revocation`,
       response_types_supported: ['code'],
-      grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials'],
+      grant_types_supported: ['authorization_code', 'refresh_token', 'client_credentials', DEVICE_CODE_GRANT_TYPE],
+      device_authorization_endpoint: `${base}/device_authorization`,
+      verification_uri: `${base}/device`,
       subject_types_supported: ['public'],
       id_token_signing_alg_values_supported: ['RS256'],
       code_challenge_methods_supported: ['S256'],
@@ -388,5 +406,149 @@ export class OidcEngine {
         // RFC 7009 returns 200 even if token is unrecognized/unparseable.
       }
     }
+  }
+
+  public async startDeviceAuthorization(form: URLSearchParams): Promise<{
+    device_code: string;
+    user_code: string;
+    verification_uri: string;
+    verification_uri_complete: string;
+    expires_in: number;
+    interval: number;
+  }> {
+    const clientId = readParam(form, 'client_id');
+    const client = this.clientMap.get(clientId);
+    if (!client) {
+      throw new OidcError('invalid_client', 'Unknown OAuth client_id.');
+    }
+    if (!(client.grant_types ?? ['authorization_code']).includes(DEVICE_CODE_GRANT_TYPE)) {
+      throw new OidcError('unauthorized_client', 'Client is not allowed to use the device grant.');
+    }
+    const requestedScope = readParam(form, 'scope', 'openid').split(/\s+/).filter(Boolean);
+    const allowedScopes = (client.scope ?? 'openid').split(/\s+/).filter(Boolean);
+    const scope = requestedScope.filter((s) => allowedScopes.includes(s)).join(' ') || 'openid';
+
+    const deviceCode = randomBytes(32).toString('base64url');
+    const userCode = generateUserCode();
+    const grantId = randomUUID();
+    const record: DeviceCodeRecord = {
+      deviceCode,
+      grantId,
+      clientId,
+      scope,
+      resource: this.opts.defaultAudience,
+      userCode,
+      status: 'pending',
+      interval: DEVICE_AUTHORIZATION_DEFAULT_INTERVAL,
+    };
+    await this.opts.store.upsertOidcRecord('DeviceCode', deviceCode, { ...record, deviceCode, uid: userCode }, DEVICE_CODE_TTL_SECONDS);
+
+    const base = this.opts.issuer.replace(/\/+$/, '');
+    return {
+      device_code: deviceCode,
+      user_code: userCode,
+      verification_uri: `${base}/device`,
+      verification_uri_complete: `${base}/device?user_code=${userCode}`,
+      expires_in: DEVICE_CODE_TTL_SECONDS,
+      interval: DEVICE_AUTHORIZATION_DEFAULT_INTERVAL,
+    };
+  }
+
+  public async getPendingDeviceAuthorization(userCode: string): Promise<DeviceCodeRecord | null> {
+    const raw = await this.opts.store.findOidcRecordByUid('DeviceCode', userCode);
+    if (!raw) return null;
+    const record = raw as unknown as DeviceCodeRecord;
+    return record.status === 'pending' ? record : null;
+  }
+
+  public async loginAndApproveDeviceAuthorization(
+    userCode: string,
+    username: string,
+    password: string,
+  ): Promise<boolean> {
+    const pending = await this.getPendingDeviceAuthorization(userCode);
+    if (!pending) return false;
+    const account = await this.opts.store.findAccountByUsername(username);
+    if (!account || account.status !== 'active' || !verifyPassword(password, account.password_hash)) {
+      throw new OidcError('invalid_credentials', 'Invalid username or password.', 401);
+    }
+    return this.approveDeviceAuthorization(userCode, account.sub);
+  }
+
+  public async approveDeviceAuthorization(userCode: string, accountId: string): Promise<boolean> {
+    const record = await this.getPendingDeviceAuthorization(userCode);
+    if (!record) return false;
+    await this.opts.store.upsertOidcRecord('DeviceCode', record.deviceCode, {
+      ...record,
+      uid: userCode,
+      status: 'authorized',
+      accountId,
+    }, DEVICE_CODE_TTL_SECONDS);
+    return true;
+  }
+
+  public async denyDeviceAuthorization(userCode: string): Promise<boolean> {
+    const record = await this.getPendingDeviceAuthorization(userCode);
+    if (!record) return false;
+    await this.opts.store.upsertOidcRecord('DeviceCode', record.deviceCode, {
+      ...record,
+      uid: userCode,
+      status: 'denied',
+    }, DEVICE_CODE_TTL_SECONDS);
+    return true;
+  }
+
+  public async exchangeDeviceCode(form: URLSearchParams): Promise<Record<string, unknown>> {
+    const deviceCode = readParam(form, 'device_code');
+    const clientId = readParam(form, 'client_id');
+    if (!deviceCode || !clientId) {
+      throw new OidcError('invalid_request', 'device_code and client_id are required.');
+    }
+    const raw = await this.opts.store.findOidcRecord('DeviceCode', deviceCode);
+    if (!raw) {
+      throw new OidcError('expired_token', 'Device code is invalid or expired.');
+    }
+    const record = raw as unknown as DeviceCodeRecord;
+    if (record.clientId !== clientId) {
+      throw new OidcError('invalid_grant', 'Client mismatch on device code.');
+    }
+
+    if (record.status === 'denied') {
+      throw new OidcError('access_denied', 'User denied the device authorization request.');
+    }
+    if (record.status === 'expired') {
+      throw new OidcError('expired_token', 'Device code expired.');
+    }
+    if (record.status === 'pending') {
+      const now = Date.now();
+      if (record.lastPolledAt && now - record.lastPolledAt < record.interval * 1000) {
+        throw new OidcError('slow_down', 'Poll faster than the requested interval.');
+      }
+      await this.opts.store.upsertOidcRecord('DeviceCode', deviceCode, {
+        ...record,
+        uid: record.userCode,
+        lastPolledAt: now,
+      }, DEVICE_CODE_TTL_SECONDS);
+      throw new OidcError('authorization_pending', 'User has not yet approved the request.');
+    }
+
+    // authorized
+    if (record.accessTokenIssued) {
+      throw new OidcError('invalid_grant', 'Device code already used; grant revoked.');
+    }
+    await this.opts.store.upsertOidcRecord('DeviceCode', deviceCode, {
+      ...record,
+      accessTokenIssued: true,
+    }, DEVICE_CODE_TTL_SECONDS);
+    if (!record.accountId) {
+      throw new OidcError('invalid_grant', 'Device authorization lacks an account.');
+    }
+    return this.issueTokenBundle({
+      grantId: record.grantId,
+      accountId: record.accountId,
+      clientId: record.clientId,
+      scope: record.scope,
+      audience: record.resource,
+    });
   }
 }
