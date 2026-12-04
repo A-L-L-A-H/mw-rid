@@ -9,3 +9,7 @@ dist/
 !.env.example
 .wrangler/
 coverage/
+.plan/
+.turbo/
+test-results/
+*.log
